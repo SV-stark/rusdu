@@ -60,3 +60,24 @@ tempfile = "3.10"
 name = "scan_benchmark"
 harness = false
 
+[package.metadata.deb]
+maintainer = "SV-stark"
+section = "utils"
+priority = "optional"
+extended-description = """
+A modern, fast, and feature-complete Rust rewrite of ncdu (NCurses Disk Usage) \
+with multi-threaded scanning, ncdu-compatible JSON/CBOR export, fuzzy search, \
+extension analytics, and live filesystem watching."""
+assets = [
+    ["target/release/rusdu", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/rusdu/README.md", "644"],
+    ["LICENSE", "usr/share/doc/rusdu/LICENSE", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/rusdu", dest = "/usr/bin/rusdu", mode = "0755" },
+    { source = "README.md", dest = "/usr/share/doc/rusdu/README.md", mode = "0644" },
+    { source = "LICENSE", dest = "/usr/share/doc/rusdu/LICENSE", mode = "0644" },
+]
+

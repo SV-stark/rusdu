@@ -75,10 +75,13 @@ Make sure your cargo bin directory (usually `~/.cargo/bin` on Unix/macOS or `%US
 ---
 
 ### Method 2: Download Pre-built Binaries
-You can download the latest pre-compiled binaries from the **[Releases](https://github.com/SV-stark/rusdu/releases)** page:
-*   **Linux**: `rusdu-linux-amd64.tar.gz`
-*   **macOS**: `rusdu-macos-amd64.tar.gz`
-*   **Windows**: `rusdu-windows-amd64.zip`
+You can download the latest pre-compiled binaries and OS packages from the **[Releases](https://github.com/SV-stark/rusdu/releases)** page:
+*   **Windows**: `rusdu-windows-amd64.exe` (standalone) or `rusdu-windows-amd64.zip`
+*   **Linux (Debian / Ubuntu)**: `.deb` (`amd64`, `arm64`)
+*   **Linux (Fedora / RHEL / openSUSE)**: `.rpm` (`x86_64`, `aarch64`)
+*   **Linux (Generic / Static)**: `rusdu-linux-amd64.tar.gz`, `rusdu-linux-amd64-musl.tar.gz`, `rusdu-linux-arm64.tar.gz`
+*   **macOS**: `rusdu-macos-arm64.tar.gz` (Apple Silicon), `rusdu-macos-amd64.tar.gz` (Intel)
+*   **Checksums**: `SHA256SUMS.txt`
 
 ---
 
