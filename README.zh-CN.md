@@ -7,7 +7,8 @@
 </div>
 
 [![Crates.io](https://img.shields.io/crates/v/rusdu.svg)](https://crates.io/crates/rusdu)
-[![Downloads](https://img.shields.io/crates/d/rusdu.svg)](https://crates.io/crates/rusdu)
+[![Crates.io Downloads](https://img.shields.io/crates/d/rusdu.svg?label=crates.io%20downloads)](https://crates.io/crates/rusdu)
+[![GitHub Downloads](https://img.shields.io/github/downloads/SV-stark/rusdu/total.svg?label=github%20downloads)](https://github.com/SV-stark/rusdu/releases)
 [![Build Status](https://github.com/SV-stark/rusdu/actions/workflows/ci.yml/badge.svg)](https://github.com/SV-stark/rusdu/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey.svg)](#)
