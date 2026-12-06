@@ -136,9 +136,13 @@ fn test_error_handling() {
     let err_path = Args::try_parse_from(["rusdu", "/first/path", "/second/path"]);
     assert!(matches!(err_path, Err(CliError::UnexpectedArgument(_))));
 
-    // Parse int error for threads wrapped in Lexopt error
-    let err_threads = Args::try_parse_from(["rusdu", "-t", "not_a_number"]);
-    assert!(matches!(err_threads, Err(CliError::Lexopt(_))));
+    // Invalid integer for threads produces InvalidValue with ncdu wording
+    let err_threads = Args::try_parse_from(["rusdu", "-t", "not_a_number"]).unwrap_err();
+    assert!(matches!(err_threads, CliError::InvalidValue(_)));
+    assert_eq!(
+        err_threads.to_string(),
+        "Invalid number of --threads: not_a_number."
+    );
 
     // Pure parsing returns HelpRequested / VersionRequested instead of process::exit
     let err_help = Args::try_parse_from(["rusdu", "--help"]);
@@ -146,4 +150,62 @@ fn test_error_handling() {
 
     let err_version = Args::try_parse_from(["rusdu", "--version"]);
     assert!(matches!(err_version, Err(CliError::VersionRequested)));
+}
+
+#[test]
+fn test_cli_error_messages_and_validation() {
+    let err_long = Args::try_parse_from(["rusdu", "--behave-unknown-flag"]).unwrap_err();
+    assert_eq!(
+        err_long.to_string(),
+        "Unrecognized option '--behave-unknown-flag'."
+    );
+
+    let err_short = Args::try_parse_from(["rusdu", "-z"]).unwrap_err();
+    assert_eq!(err_short.to_string(), "Unrecognized option '-z'.");
+
+    let err_multi = Args::try_parse_from(["rusdu", "dir1", "dir2"]).unwrap_err();
+    assert_eq!(
+        err_multi.to_string(),
+        "Multiple directories given, see rusdu -h for help."
+    );
+
+    let err_missing = Args::try_parse_from(["rusdu", "-f"]).unwrap_err();
+    assert_eq!(err_missing.to_string(), "Option '-f' requires an argument.");
+
+    let err_color = Args::try_parse_from(["rusdu", "--color", "invalid"]).unwrap_err();
+    assert_eq!(err_color.to_string(), "Unknown --color option: invalid.");
+
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--compress-level", "0"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--compress-level", "23"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--export-block-size", "0"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--export-block-size", "1"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--graph-style", "invalid"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--shared-column", "invalid"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "--sort", "bogus"]),
+        Err(CliError::InvalidValue(_))
+    ));
+    assert!(Args::try_parse_from(["rusdu", "--sort", "mtime-asc"]).is_ok());
+    assert!(matches!(
+        Args::try_parse_from(["rusdu", "-o", "out.json", "-O", "out.ncdu"]),
+        Err(CliError::InvalidValue(_))
+    ));
 }

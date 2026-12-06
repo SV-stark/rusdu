@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-06
+
+### Fixed — `ncdu 2.9.2` Binary CBOR (`ncduEX1`) Interoperability
+- **Corrected item type codes & post-order layout (`bin_write.rs`)**: Fixed swapped item type codes (`0 = dir`, `1 = file`), switched to post-order DFS serialization with compact relative `prev`/`sub` offsets, indefinite-length CBOR maps (`0xbf..0xff`), CBOR byte-string filenames, parent-matching `dev` omission, minimal excluded entries, and `zstd::bulk::compress` (writing `Frame_Content_Size` in the Zstd frame header as required by `ncdu`).
+- **Compatible binary reader (`bin_read.rs`)**: Added support for both indefinite-length (`0xbf..0xff`) and definite-length CBOR maps, CBOR byte-string and text-string names, corrected `0 = dir` / `1 = file` decoding, directory `asize`/`dsize` restoration, and `parent_dev` inheritance.
+
+### Fixed — JSON Export & Scanning Parity
+- **JSON export alignment (`json_write.rs`)**: Omitted zero `asize`/`dsize` and child `dev` matching the parent, serialized excluded/cache directories as flat `{"name":...,"excluded":...}` objects, ordered `notreg` before extended fields, and formatted output with per-entry newlines and a trailing newline.
+- **Directory sizes & symlink handling (`walker.rs`, `parallel.rs`)**: Recorded real directory `asize`/`dsize` from platform metadata; fixed `-L` (`--follow-symlinks`) so regular-file targets drop `NOT_REG`, directory symlinks keep their own `lstat` metadata, and `-t N -L` no longer drops broken symlinks (`jwalk` `.follow_links(false)`).
+- **Unreadable directories in parallel mode (`parallel.rs`)**: Checked `entry.read_children_error.is_some()` to preserve `READ_ERROR` on `chmod 000` directories under `-t > 1`, and gated the unreadable-directory warning behind `progress_mode != ProgressMode::Silent`.
+
+### Fixed — CLI Validation, TTY Guard & Error Messages
+- **Non-TTY stdin guard & `-f` ordering (`main.rs`)**: Exits with code `1` and `Standard input is not a TTY. Did you mean to import a file using '-f -'?` when invoked non-interactively without `-o`/`-O`, while validating `-f <FILE>` before the TUI TTY check.
+- **Fail-fast path checks & `ncdu` stderr wording (`main.rs`, `cli.rs`)**: Validated `-X` (`--exclude-from`) and `-o`/`-O` export paths before scanning, suppressed non-TTY stderr progress noise, and matched `ncdu` wording for unknown options, missing arguments, invalid enum/numeric ranges (`--graph-style`, `--shared-column`, `--sort`, `--color`, `--compress-level` `1–22`, `--export-block-size` `4–16000`), and `-o`/`-O` mutual exclusion.
+
+### Testing
+- Added `test_cli_error_messages_and_validation`, `test_json_export_ncdu_formatting_and_round_trip`, and `test_symlink_and_unreadable_dir_edge_cases_single_and_parallel`, and updated `test_golden_ncdu_binary_spec_vector` to the real `ncduEX1` specification.
+- Verified against `ncdu 2.9.2` via `behave` differential testing (`449/477` default, `450/477` with `-ignore-stderr`, `36/37` flags compatible, `0` timeouts, `0` exit-code diffs), bidirectional JSON and multi-block CBOR round-trips, and 7/7 edge-case suites; `cargo test` green (`48` Windows / `49` Linux) and `cargo fmt --check` clean.
+
 ## [0.5.0] - 2026-11-14
 
 ### Added

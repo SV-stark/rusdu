@@ -444,19 +444,14 @@ fn test_kernfs_flag_priority_over_excluded() {
 fn test_golden_ncdu_binary_spec_vector() {
     enum TestCborVal {
         Int(i64),
+        Bytes(&'static [u8]),
         Text(&'static str),
         Bool(bool),
     }
 
     fn encode_test_item(fields: &[(u8, TestCborVal)]) -> Vec<u8> {
         let mut buf = Vec::new();
-        let map_len = fields.len();
-        if map_len < 24 {
-            buf.push(0xa0 | (map_len as u8));
-        } else {
-            buf.push(0xb8);
-            buf.push(map_len as u8);
-        }
+        buf.push(0xbf);
         for (k, v) in fields {
             if *k < 24 {
                 buf.push(*k);
@@ -496,6 +491,15 @@ fn test_golden_ncdu_binary_spec_vector() {
                         }
                     }
                 }
+                TestCborVal::Bytes(bytes) => {
+                    if bytes.len() < 24 {
+                        buf.push(0x40 | (bytes.len() as u8));
+                    } else {
+                        buf.push(0x58);
+                        buf.push(bytes.len() as u8);
+                    }
+                    buf.extend_from_slice(bytes);
+                }
                 TestCborVal::Text(s) => {
                     let bytes = s.as_bytes();
                     if bytes.len() < 24 {
@@ -509,39 +513,40 @@ fn test_golden_ncdu_binary_spec_vector() {
                 TestCborVal::Bool(b) => buf.push(if *b { 0xf5 } else { 0xf4 }),
             }
         }
+        buf.push(0xff);
         buf
     }
 
-    // Child 1: regular file
+    // Post-order layout (matching ncdu 2.9.2): child1, child2, root
+    // Child 1: regular file (type 1)
     let child1_bytes = encode_test_item(&[
-        (0, TestCborVal::Int(0)), // type: 0 (file)
-        (1, TestCborVal::Text("first_child.txt")),
+        (0, TestCborVal::Int(1)),
+        (1, TestCborVal::Bytes(b"first_child.txt")),
         (3, TestCborVal::Int(5000)),
         (4, TestCborVal::Int(8192)),
-        (5, TestCborVal::Int(1)),
     ]);
 
-    // Child 2: hardlink candidate (last child)
+    // Child 2: hardlink candidate (type 3, last child)
     let rel_prev = -(child1_bytes.len() as i64);
     let child2_bytes = encode_test_item(&[
-        (0, TestCborVal::Int(3)), // type: 3 (hardlink)
-        (1, TestCborVal::Text("second_child.bin")),
-        (2, TestCborVal::Int(rel_prev)), // relative pointer to child 1
+        (0, TestCborVal::Int(3)),
+        (1, TestCborVal::Bytes(b"second_child.bin")),
+        (2, TestCborVal::Int(rel_prev)),
         (3, TestCborVal::Int(5000)),
         (4, TestCborVal::Int(8192)),
-        (5, TestCborVal::Int(1)),
-        (13, TestCborVal::Int(77777)), // ino
-        (14, TestCborVal::Int(2)),     // nlink
-        (15, TestCborVal::Int(1001)),  // uid
-        (16, TestCborVal::Int(1001)),  // gid
-        (17, TestCborVal::Int(0o644)), // mode
+        (13, TestCborVal::Int(77777)),
+        (14, TestCborVal::Int(2)),
+        (15, TestCborVal::Int(1001)),
+        (16, TestCborVal::Int(1001)),
+        (17, TestCborVal::Int(0o644)),
         (18, TestCborVal::Int(1700000010)),
     ]);
 
-    // Root directory item (Offset 0 in block 0)
-    let dummy_root_bytes = encode_test_item(&[
-        (0, TestCborVal::Int(1)), // type: 1 (dir)
-        (1, TestCborVal::Text("/golden_root")),
+    let root_offset = child1_bytes.len() + child2_bytes.len();
+    let rel_sub = -(child2_bytes.len() as i64);
+    let root_bytes = encode_test_item(&[
+        (0, TestCborVal::Int(0)), // type: 0 (dir)
+        (1, TestCborVal::Bytes(b"/golden_root")),
         (3, TestCborVal::Int(0)),
         (4, TestCborVal::Int(0)),
         (5, TestCborVal::Int(1)),
@@ -549,38 +554,18 @@ fn test_golden_ncdu_binary_spec_vector() {
         (7, TestCborVal::Int(10000)),
         (8, TestCborVal::Int(16384)),
         (11, TestCborVal::Int(2)),
-        (12, TestCborVal::Int(100)), // placeholder sub
+        (12, TestCborVal::Int(rel_sub)), // relative sub to last child
         (15, TestCborVal::Int(1000)),
         (16, TestCborVal::Int(1000)),
         (17, TestCborVal::Int(0o755)),
         (18, TestCborVal::Int(1700000000)),
         (99, TestCborVal::Text("unknown_field_tolerance")),
     ]);
-
-    let child2_offset = dummy_root_bytes.len() + child1_bytes.len();
-    let root_bytes = encode_test_item(&[
-        (0, TestCborVal::Int(1)),
-        (1, TestCborVal::Text("/golden_root")),
-        (3, TestCborVal::Int(0)),
-        (4, TestCborVal::Int(0)),
-        (5, TestCborVal::Int(1)),
-        (6, TestCborVal::Bool(false)),
-        (7, TestCborVal::Int(10000)),
-        (8, TestCborVal::Int(16384)),
-        (11, TestCborVal::Int(2)),
-        (12, TestCborVal::Int(child2_offset as i64)), // absolute sub to last child
-        (15, TestCborVal::Int(1000)),
-        (16, TestCborVal::Int(1000)),
-        (17, TestCborVal::Int(0o755)),
-        (18, TestCborVal::Int(1700000000)),
-        (99, TestCborVal::Text("unknown_field_tolerance")),
-    ]);
-    assert_eq!(root_bytes.len(), dummy_root_bytes.len());
 
     let mut decompressed_final = Vec::new();
-    decompressed_final.extend_from_slice(&root_bytes);
     decompressed_final.extend_from_slice(&child1_bytes);
     decompressed_final.extend_from_slice(&child2_bytes);
+    decompressed_final.extend_from_slice(&root_bytes);
 
     // 2. Package into ncdu 2.x binary container
     let mut golden_file = Vec::new();
@@ -605,7 +590,7 @@ fn test_golden_ncdu_binary_spec_vector() {
     let mut index_content = Vec::new();
     let pointer_0 = (block_0_file_offset << 24) | (block_len as u64 & 0xFFFFFF);
     index_content.extend_from_slice(&pointer_0.to_be_bytes());
-    let root_itemref = 0u64; // Block 0, offset 0
+    let root_itemref = root_offset as u64; // Block 0, root_offset
     index_content.extend_from_slice(&root_itemref.to_be_bytes());
 
     let index_block_len = 4 + index_content.len() as u32 + 4;
@@ -947,4 +932,120 @@ fn test_excluded_file_vs_dir_scanning() {
             assert!(child.is_dir(), "Excluded directory must remain a directory");
         }
     }
+}
+
+#[test]
+fn test_json_export_ncdu_formatting_and_round_trip() {
+    let mut root = TreeNode::new_dir("root".to_string(), 70, 1, EntryFlags::empty(), None);
+    root.asize = 160;
+    let mut arena = TreeArena::new(root);
+
+    let file = TreeNode::new_file(
+        "a.txt".to_string(),
+        6,
+        4096,
+        70,
+        2,
+        1,
+        EntryFlags::empty(),
+        None,
+    );
+    arena.add_child(arena.root, file);
+
+    let excl_dir = TreeNode::new_dir("cachedir".to_string(), 70, 3, EntryFlags::EXCLUDED, None);
+    arena.add_child(arena.root, excl_dir);
+
+    rusdu::tree::stats::recalculate_stats(&mut arena);
+
+    let json_bytes = json_write::export_json(&arena).expect("JSON export failed");
+    let json_str = std::str::from_utf8(&json_bytes).expect("valid UTF-8");
+
+    assert!(
+        json_str.ends_with("]\n"),
+        "JSON export should end with newline"
+    );
+    assert!(
+        json_str.contains(r#"{"name":"root","asize":160,"dev":70}"#),
+        "root should omit zero dsize and keep dev: {}",
+        json_str
+    );
+    assert!(
+        json_str.contains(r#"{"name":"a.txt","asize":6,"dsize":4096}"#),
+        "child on same device should omit dev: {}",
+        json_str
+    );
+    assert!(
+        json_str.contains(",\n{\"name\":\"cachedir\",\"excluded\":\"pattern\"}]"),
+        "excluded dir should serialize as flat object: {}",
+        json_str
+    );
+
+    let imported = json_read::import_json(&json_bytes).expect("JSON round-trip import failed");
+    assert_eq!(imported.get(imported.root).children.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_and_unreadable_dir_edge_cases_single_and_parallel() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().expect("Failed to create tempdir");
+    let root = tmp.path();
+
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), b"12345").unwrap();
+
+    symlink("sub", root.join("dir_sym")).unwrap();
+    symlink("/nonexistent/target_xyz", root.join("broken_sym")).unwrap();
+
+    let no_read = root.join("no_read_dir");
+    std::fs::create_dir(&no_read).unwrap();
+    std::fs::write(no_read.join("secret.txt"), b"s").unwrap();
+    std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    for threads in [1, 4] {
+        let opts = rusdu::scan::ScanOptions {
+            one_file_system: false,
+            exclude_patterns: Vec::new(),
+            exclude_from: None,
+            exclude_caches: false,
+            exclude_kernfs: false,
+            follow_symlinks: true,
+            threads,
+            extended: false,
+            update_interval_ms: 100,
+        };
+
+        let arena = rusdu::scan::scan_directory(root, opts, rusdu::scan::ProgressMode::Silent)
+            .unwrap_or_else(|e| {
+                let _ = std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o755));
+                panic!("scan failed for threads={threads}: {e}");
+            });
+
+        let children = &arena.get(arena.root).children;
+        let find = |name: &str| {
+            children
+                .iter()
+                .map(|&id| arena.get(id))
+                .find(|n| n.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing {name} for threads={threads}"))
+        };
+
+        let dir_sym = find("dir_sym");
+        assert!(dir_sym.flags.contains(EntryFlags::NOT_REG));
+        assert!(!dir_sym.flags.contains(EntryFlags::HARD_LINK));
+        assert_eq!(dir_sym.asize, 3);
+
+        let broken_sym = find("broken_sym");
+        assert!(broken_sym.flags.contains(EntryFlags::NOT_REG));
+
+        let nr = find("no_read_dir");
+        assert!(
+            nr.flags.contains(EntryFlags::READ_ERROR),
+            "no_read_dir must have READ_ERROR for threads={threads}"
+        );
+    }
+
+    std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

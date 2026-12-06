@@ -31,13 +31,15 @@ pub fn scan_single_threaded(
     }
     let root_plat = get_metadata(root_path, &root_meta, opts.extended);
 
-    let root_node = TreeNode::new_dir(
+    let mut root_node = TreeNode::new_dir(
         root_path.to_string_lossy().into_owned(),
         root_plat.dev,
         root_plat.ino,
         EntryFlags::empty(),
         root_plat.extended,
     );
+    root_node.asize = root_plat.asize;
+    root_node.dsize = root_plat.dsize;
 
     let mut arena = TreeArena::new(root_node);
     let mut stats = ScanStats {
@@ -192,11 +194,10 @@ fn walk_dir_iterative(
             let (meta, is_dir_to_recurse) = if is_symlink {
                 if opts.follow_symlinks {
                     match fs::metadata(&path) {
-                        Ok(target_meta) => {
-                            // ncdu follows symlinks to files only, NEVER directories
-                            (target_meta, false)
-                        }
-                        Err(_) => match entry.metadata() {
+                        // ncdu follows symlinks to non-directories only; directory
+                        // symlinks keep their own lstat metadata.
+                        Ok(target_meta) if !target_meta.is_dir() => (target_meta, false),
+                        _ => match entry.metadata() {
                             Ok(m) => (m, false),
                             Err(_) => continue,
                         },
@@ -239,18 +240,20 @@ fn walk_dir_iterative(
             update_progress(&path, stats, progress_mode);
 
             if is_dir_to_recurse {
-                let child_node = TreeNode::new_dir(
+                let mut child_node = TreeNode::new_dir(
                     file_name,
                     plat.dev,
                     plat.ino,
                     EntryFlags::empty(),
                     plat.extended,
                 );
+                child_node.asize = plat.asize;
+                child_node.dsize = plat.dsize;
                 let child_id = arena.add_child(parent_id, child_node);
                 subdirs.push((child_id, path));
             } else {
                 let mut flags = EntryFlags::empty();
-                if is_symlink || !meta.is_file() {
+                if !meta.is_file() {
                     flags.insert(EntryFlags::NOT_REG);
                 }
                 if plat.nlink > 1 {

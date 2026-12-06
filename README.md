@@ -43,9 +43,19 @@ A modern, fast, and feature-complete Rust rewrite of the classic **ncdu** (NCurs
 ## ⚖️ Comparison with Original ncdu 2.x (Zig)
 
 ### Pros of rusdu
-*   **Native Windows Support**: The original `ncdu` is primarily POSIX-targeted, whereas `rusdu` runs natively on Windows CMD, PowerShell, and Windows Terminal.
+*   **Native Windows Support**: The original `ncdu` is primarily POSIX-targeted, whereas `rusdu` runs natively on Windows CMD, PowerShell, and Windows Terminal with cluster-size accuracy and volume serial detection.
 *   **Compile-Time Memory Safety**: Rust's borrow checker prevents memory leaks, dangling pointers, and data races, which is highly beneficial for multi-threaded directory traversals.
-*   **Active Ecosystem**: Easier to build, extend, and package using `cargo` with zero external C library dependencies.
+*   **Active Ecosystem**: Easier to build, extend, and package using `cargo` with zero external C library dependencies (and optional `--features mimalloc` allocator support).
+*   **Verified `ncdu 2.9.2` Interoperability**: Compatible CLI flags, JSON exports, and `ncduEX1` binary CBOR (`-O`/`-f`) round-trips, plus graceful `-t 0` thread clamping.
+
+### Extra Features Beyond ncdu
+*   **Live Background File Watcher**: Automatically monitors the active directory and alerts you when files change on disk.
+*   **Global Fuzzy Search (`f` / `Ctrl+F`) & Quick Filter (`/`)**: Tree-wide fuzzy search across all scanned directories and instant live filtering in the current view.
+*   **File Preview Sidebar (`p` / `Tab`) & Extension Analytics (`E`)**: Bounded text/binary preview pane and recursive usage breakdown by file extension.
+*   **Drive & Mount Selector (`V`)**: Quick-switch between Windows logical drives and Unix mounts.
+*   **Mouse Support & Nerd Font Icons (`--icons`)**: Scroll-wheel navigation, click-to-select/open, and optional file/directory icons.
+*   **TOML Custom Theming (`config.toml`) & Custom Actions (`actions.conf`)**: Per-element colors, `[[color.size_thresholds]]` rules, built-in `y` (clipboard), `o` (file manager), `v` (editor), and user-defined keybindings.
+*   **Diagnostic Logging (`--log-file`) & Explicit Negate Flags**: `--log-file` diagnostics plus explicit `--no-*` / `--include-*` / `--disable-*` overrides for every toggle.
 
 ### Cons of rusdu
 *   **Binary Size**: Compiled Rust TUI binaries are slightly larger (approx 2-3MB stripped) compared to Zig's extremely lightweight, sub-megabyte binaries.
@@ -96,8 +106,9 @@ rusdu [PATH] [OPTIONS]
 | `-f <FILE>` | `--import <FILE>` | Load and browse a previously exported JSON or binary file (use `-` for stdin) |
 | `-o <FILE>` | `--export-json <FILE>` | Scan directory and stream results to an ncdu-compatible JSON file (use `-` for stdout) |
 | `-O <FILE>` | `--export-bin <FILE>` | Scan directory and export results to an ncdu 2.x binary CBOR file (use `-` for stdout) |
-| | `--export-block-size <KB>`| Set data block size for binary export in KiB (default: 64) |
-| `-c <N>` | `--compress-level <N>` | Set Zstandard compression level for binary export (1–22, default: 3) |
+| | `--export-block-size <KB>`| Set data block size for binary export in KiB (`4–16000`, default: 64) |
+| `-c` | `--compress` | Enable Zstandard compression for JSON export (`-o`) |
+| | `--compress-level <N>` | Set Zstandard compression level (`1–22`, default: 3) |
 | `-e` | `--extended` | Enable extended metadata mode (captures mtime, uid, gid, mode) |
 | | `--no-extended` | Disable extended metadata mode |
 | `-x` | `--one-file-system` | Stay on the current filesystem partition / drive |
@@ -128,8 +139,8 @@ rusdu [PATH] [OPTIONS]
 | | `--disk-usage` | Show actual allocated disk block usage (default) |
 | | `--show-hidden` / `--no-show-hidden` | Show or hide excluded / hidden items by default |
 | | `--sort <COLUMN>` | Set initial sort order (`disk-usage-desc`, `name-asc`, `items-desc`, etc.) |
-| | `--color <SCHEME>` | Set color theme (`default`, `dark`, `classic`, `off`) |
-| | `--graph-style <STYLE>`| Set graph visualization (`both`, `percent`, `graph`, `none`) |
+| | `--color <SCHEME>` | Set color theme (`off`, `dark`, `dark-bg`) |
+| | `--graph-style <STYLE>`| Set graph visualization (`hash`, `half-block`, `eighth-block`) |
 | | `--shared-column <MODE>`| Set shared size column (`off`, `shared`, `unique`) |
 | | `--delete-command <CMD>`| Use custom shell command for deletion (path passed via `$NCDU_DELETE_PATH`) |
 | | `--icons` | Enable Nerd Font file and directory icons in TUI browser |

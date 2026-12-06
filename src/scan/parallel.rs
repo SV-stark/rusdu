@@ -34,13 +34,15 @@ pub fn scan_parallel(
     }
     let root_plat = get_metadata(root_path, &root_meta, opts.extended);
 
-    let root_node = TreeNode::new_dir(
+    let mut root_node = TreeNode::new_dir(
         root_path.to_string_lossy().into_owned(),
         root_plat.dev,
         root_plat.ino,
         EntryFlags::empty(),
         root_plat.extended,
     );
+    root_node.asize = root_plat.asize;
+    root_node.dsize = root_plat.dsize;
 
     let mut arena = TreeArena::new(root_node);
     let mut stats = ScanStats {
@@ -55,7 +57,10 @@ pub fn scan_parallel(
     // Build the WalkDir with the specified number of threads and sort by depth
     // to guarantee parent directories are added to arena/path_to_id before child items.
     let walk = WalkDirGeneric::<((), Option<NodeId>)>::new(root_path)
-        .follow_links(opts.follow_symlinks)
+        // ncdu never recurses into symlinked directories; handling symlink
+        // targets manually below also prevents jwalk from dropping broken
+        // symlinks as walk errors when -L is enabled.
+        .follow_links(false)
         .parallelism(Parallelism::RayonNewPool(opts.threads))
         // jwalk defaults `skip_hidden` to true, which silently drops every
         // dotfile/dot-directory. The single-threaded walker reads them, so the
@@ -172,14 +177,14 @@ pub fn scan_parallel(
         let (meta, is_dir) = if is_symlink {
             if opts.follow_symlinks {
                 match std::fs::metadata(&path) {
-                    Ok(target_meta) => (target_meta, false),
-                    Err(_) => match entry.metadata() {
+                    Ok(target_meta) if !target_meta.is_dir() => (target_meta, false),
+                    _ => match std::fs::symlink_metadata(&path) {
                         Ok(m) => (m, false),
                         Err(_) => continue,
                     },
                 }
             } else {
-                match entry.metadata() {
+                match std::fs::symlink_metadata(&path) {
                     Ok(m) => (m, false),
                     Err(_) => continue,
                 }
@@ -225,18 +230,19 @@ pub fn scan_parallel(
         update_progress(&path, &mut stats, progress_mode);
 
         if is_dir {
-            let child_node = TreeNode::new_dir(
-                file_name,
-                plat.dev,
-                plat.ino,
-                EntryFlags::empty(),
-                plat.extended,
-            );
+            let mut dir_flags = EntryFlags::empty();
+            if entry.read_children_error.is_some() {
+                dir_flags.insert(EntryFlags::READ_ERROR);
+            }
+            let mut child_node =
+                TreeNode::new_dir(file_name, plat.dev, plat.ino, dir_flags, plat.extended);
+            child_node.asize = plat.asize;
+            child_node.dsize = plat.dsize;
             let child_id = arena.add_child(parent_id, child_node);
             path_to_id.insert(path.clone(), child_id);
         } else {
             let mut flags = EntryFlags::empty();
-            if is_symlink || !entry.file_type.is_file() {
+            if !meta.is_file() {
                 flags.insert(EntryFlags::NOT_REG);
             }
             if plat.nlink > 1 {
@@ -268,7 +274,7 @@ pub fn scan_parallel(
         }
     }
 
-    if !walk_errors.is_empty() {
+    if !walk_errors.is_empty() && progress_mode != ProgressMode::Silent {
         eprintln!(
             "Warning: {} director{} could not be read",
             walk_errors.len(),

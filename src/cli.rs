@@ -9,11 +9,14 @@ pub enum CliError {
     #[error("Failed to parse integer: {0}")]
     ParseInt(#[from] std::num::ParseIntError),
 
-    #[error("Unexpected argument: {0:?}")]
+    #[error("Multiple directories given, see rusdu -h for help.")]
     UnexpectedArgument(std::ffi::OsString),
 
-    #[error("Unknown option: {0:?}")]
+    #[error("Unrecognized option '{0}'.")]
     UnknownOption(String),
+
+    #[error("{0}")]
+    InvalidValue(String),
 
     #[error("Help requested")]
     HelpRequested,
@@ -180,7 +183,7 @@ impl Args {
         let mut parser = lexopt::Parser::from_iter(iter);
         let mut args = Args::default();
 
-        while let Some(arg) = parser.next()? {
+        while let Some(arg) = parser.next().map_err(map_lexopt_err)? {
             match arg {
                 Arg::Short('h') | Arg::Long("help") => {
                     return Err(CliError::HelpRequested);
@@ -189,13 +192,13 @@ impl Args {
                     return Err(CliError::VersionRequested);
                 }
                 Arg::Short('f') | Arg::Long("import") => {
-                    args.import_file = Some(parser.value()?.into());
+                    args.import_file = Some(parser.value().map_err(map_lexopt_err)?.into());
                 }
                 Arg::Short('o') | Arg::Long("export-json") => {
-                    args.export_json = Some(parser.value()?.into());
+                    args.export_json = Some(parser.value().map_err(map_lexopt_err)?.into());
                 }
                 Arg::Short('O') | Arg::Long("export-bin") => {
-                    args.export_bin = Some(parser.value()?.into());
+                    args.export_bin = Some(parser.value().map_err(map_lexopt_err)?.into());
                 }
                 Arg::Short('e') | Arg::Long("extended") => {
                     args.extended = true;
@@ -215,10 +218,11 @@ impl Args {
                     args.one_file_system = false;
                 }
                 Arg::Long("exclude") => {
-                    args.exclude.push(parser.value()?.string()?);
+                    args.exclude
+                        .push(parser.value().map_err(map_lexopt_err)?.string()?);
                 }
                 Arg::Short('X') | Arg::Long("exclude-from") => {
-                    args.exclude_from = Some(parser.value()?.into());
+                    args.exclude_from = Some(parser.value().map_err(map_lexopt_err)?.into());
                 }
                 Arg::Long("exclude-caches") => {
                     args.exclude_caches = true;
@@ -245,7 +249,11 @@ impl Args {
                     args.follow_symlinks = false;
                 }
                 Arg::Short('t') | Arg::Long("threads") => {
-                    let val: usize = parser.value()?.parse()?;
+                    let raw = parser.value().map_err(map_lexopt_err)?;
+                    let s = raw.to_string_lossy();
+                    let val: usize = s.parse().map_err(|_| {
+                        CliError::InvalidValue(format!("Invalid number of --threads: {}.", s))
+                    })?;
                     args.threads = Some(val);
                 }
                 Arg::Short('c') | Arg::Long("compress") => {
@@ -257,11 +265,37 @@ impl Args {
                     args.compress = false;
                 }
                 Arg::Long("compress-level") => {
-                    let val: i32 = parser.value()?.parse()?;
+                    let raw = parser.value().map_err(map_lexopt_err)?;
+                    let s = raw.to_string_lossy();
+                    let val: i32 = s.parse().map_err(|_| {
+                        CliError::InvalidValue(format!(
+                            "Invalid number for --compress-level: {}.",
+                            s
+                        ))
+                    })?;
+                    if !(1..=22).contains(&val) {
+                        return Err(CliError::InvalidValue(format!(
+                            "Invalid number for --compress-level: {}.",
+                            s
+                        )));
+                    }
                     args.compress_level = Some(val);
                 }
                 Arg::Long("export-block-size") => {
-                    let val: usize = parser.value()?.parse()?;
+                    let raw = parser.value().map_err(map_lexopt_err)?;
+                    let s = raw.to_string_lossy();
+                    let val: usize = s.parse().map_err(|_| {
+                        CliError::InvalidValue(format!(
+                            "Invalid number for --export-block-size: {}.",
+                            s
+                        ))
+                    })?;
+                    if !(4..=16000).contains(&val) {
+                        return Err(CliError::InvalidValue(format!(
+                            "Invalid number for --export-block-size: {}.",
+                            s
+                        )));
+                    }
                     args.export_block_size = Some(val);
                 }
                 Arg::Short('0') | Arg::Long("silent") => {
@@ -367,13 +401,46 @@ impl Args {
                     args.show_percent = false;
                 }
                 Arg::Long("graph-style") => {
-                    args.graph_style = parser.value()?.string()?;
+                    let val = parser.value().map_err(map_lexopt_err)?.string()?;
+                    match val.as_str() {
+                        "hash" | "half-block" | "eighth-block" => args.graph_style = val,
+                        _ => {
+                            return Err(CliError::InvalidValue(format!(
+                                "Unknown --graph-style option: {}.",
+                                val
+                            )));
+                        }
+                    }
                 }
                 Arg::Long("shared-column") => {
-                    args.shared_column = parser.value()?.string()?;
+                    let val = parser.value().map_err(map_lexopt_err)?.string()?;
+                    match val.as_str() {
+                        "off" | "shared" | "unique" => args.shared_column = val,
+                        _ => {
+                            return Err(CliError::InvalidValue(format!(
+                                "Unknown --shared-column option: {}.",
+                                val
+                            )));
+                        }
+                    }
                 }
                 Arg::Long("sort") => {
-                    args.sort = parser.value()?.string()?;
+                    let val = parser.value().map_err(map_lexopt_err)?.string()?;
+                    let base = val
+                        .strip_suffix("-asc")
+                        .or_else(|| val.strip_suffix("-desc"))
+                        .unwrap_or(&val);
+                    match base {
+                        "disk-usage" | "name" | "apparent-size" | "itemcount" | "mtime" => {
+                            args.sort = val;
+                        }
+                        _ => {
+                            return Err(CliError::InvalidValue(format!(
+                                "Unknown --sort option: {}.",
+                                val
+                            )));
+                        }
+                    }
                 }
                 Arg::Long("enable-natsort") => {
                     args.enable_natsort = true;
@@ -408,16 +475,25 @@ impl Args {
                     args.confirm_delete = false;
                 }
                 Arg::Long("delete-command") => {
-                    args.delete_command = Some(parser.value()?.string()?);
+                    args.delete_command = Some(parser.value().map_err(map_lexopt_err)?.string()?);
                 }
                 Arg::Long("color") => {
-                    args.color = parser.value()?.string()?;
+                    let val = parser.value().map_err(map_lexopt_err)?.string()?;
+                    match val.as_str() {
+                        "off" | "dark" | "dark-bg" => args.color = val,
+                        _ => {
+                            return Err(CliError::InvalidValue(format!(
+                                "Unknown --color option: {}.",
+                                val
+                            )));
+                        }
+                    }
                 }
                 Arg::Long("icons") => {
                     args.icons = true;
                 }
                 Arg::Long("log-file") => {
-                    args.log_file = Some(parser.value()?.into());
+                    args.log_file = Some(parser.value().map_err(map_lexopt_err)?.into());
                 }
                 Arg::Value(val) => {
                     if args.path.is_none() {
@@ -426,13 +502,31 @@ impl Args {
                         return Err(CliError::UnexpectedArgument(val));
                     }
                 }
-                _ => {
-                    return Err(CliError::UnknownOption(format!("{:?}", arg)));
+                Arg::Long(opt) => {
+                    return Err(CliError::UnknownOption(format!("--{}", opt)));
+                }
+                Arg::Short(c) => {
+                    return Err(CliError::UnknownOption(format!("-{}", c)));
                 }
             }
         }
 
+        if args.export_json.is_some() && args.export_bin.is_some() {
+            return Err(CliError::InvalidValue(
+                "Cannot specify both -o and -O.".to_string(),
+            ));
+        }
+
         Ok(args)
+    }
+}
+
+fn map_lexopt_err(err: lexopt::Error) -> CliError {
+    match err {
+        lexopt::Error::MissingValue { option: Some(opt) } => {
+            CliError::InvalidValue(format!("Option '{}' requires an argument.", opt))
+        }
+        other => CliError::Lexopt(other),
     }
 }
 

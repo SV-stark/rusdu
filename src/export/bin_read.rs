@@ -86,13 +86,13 @@ pub fn import_bin(file_bytes: &[u8]) -> Result<TreeArena> {
         while !cursor.is_eof() {
             let item_offset = cursor.pos;
 
-            let map_len = match cursor.read_map_len() {
+            let map_len = match cursor.read_map_header() {
                 Ok(l) => l,
                 Err(_) => break, // Reached end of data in block
             };
 
             // Parse fields according to exact ncdu 2.x specification
-            let mut item_type = 0i64;
+            let mut item_type = 1i64;
             let mut name = String::new();
             let mut prev_sibling_target = None;
             let mut asize = 0i64;
@@ -108,11 +108,10 @@ pub fn import_bin(file_bytes: &[u8]) -> Result<TreeArena> {
             let mut mode = None;
             let mut mtime = None;
 
-            for _ in 0..map_len {
-                let key = cursor.read_int()?;
+            let mut read_field = |key: i64, cursor: &mut CborCursor<'_>| -> Result<()> {
                 match key {
                     0 => item_type = cursor.read_int()?,
-                    1 => name = cursor.read_text()?.to_string(),
+                    1 => name = cursor.read_name()?,
                     2 => {
                         let val = cursor.read_int()?;
                         if val < 0 {
@@ -171,10 +170,28 @@ pub fn import_bin(file_bytes: &[u8]) -> Result<TreeArena> {
                     18 => mtime = Some(cursor.read_int()?),
                     _ => cursor.skip_value()?,
                 }
+                Ok(())
+            };
+
+            match map_len {
+                Some(len) => {
+                    for _ in 0..len {
+                        let key = cursor.read_int()?;
+                        read_field(key, &mut cursor)?;
+                    }
+                }
+                None => {
+                    while cursor.peek_byte() != Some(0xFF) {
+                        let key = cursor.read_int()?;
+                        read_field(key, &mut cursor)?;
+                    }
+                    let _ = cursor.read_byte()?; // consume 0xFF break
+                }
             }
 
             let mut flags = match item_type {
-                1 => EntryFlags::IS_DIR,
+                0 => EntryFlags::IS_DIR,
+                1 => EntryFlags::empty(),
                 2 => EntryFlags::NOT_REG,
                 3 => EntryFlags::HARD_LINK,
                 -1 => EntryFlags::READ_ERROR,
@@ -190,7 +207,7 @@ pub fn import_bin(file_bytes: &[u8]) -> Result<TreeArena> {
             if rderr_sub {
                 flags.insert(EntryFlags::SUB_ERROR);
             }
-            if nlink > 1 && item_type != 1 {
+            if nlink > 1 && item_type != 0 {
                 flags.insert(EntryFlags::HARD_LINK);
             }
 
@@ -206,8 +223,11 @@ pub fn import_bin(file_bytes: &[u8]) -> Result<TreeArena> {
                 None
             };
 
-            let node = if item_type == 1 {
-                TreeNode::new_dir(name, dev, ino, flags, extended)
+            let node = if item_type == 0 {
+                let mut d = TreeNode::new_dir(name, dev, ino, flags, extended);
+                d.asize = asize;
+                d.dsize = dsize;
+                d
             } else {
                 TreeNode::new_file(name, asize, dsize, dev, ino, nlink, flags, extended)
             };
@@ -296,8 +316,12 @@ fn build_arena_recursive(
     let mut stack: Vec<(NodeId, usize)> = vec![(parent_id, parent_idx)];
 
     while let Some((parent_id, parent_idx)) = stack.pop() {
+        let parent_dev = arena.get(parent_id).dev;
         for &child_idx in &children_lists[parent_idx] {
-            let child_node = std::mem::take(&mut node_list[child_idx]);
+            let mut child_node = std::mem::take(&mut node_list[child_idx]);
+            if child_node.dev == 0 && parent_dev != 0 {
+                child_node.dev = parent_dev;
+            }
             let child_id = arena.add_child(parent_id, child_node);
             stack.push((child_id, child_idx));
         }
@@ -316,6 +340,10 @@ impl<'a> CborCursor<'a> {
 
     fn is_eof(&self) -> bool {
         self.pos >= self.data.len()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
     }
 
     fn read_byte(&mut self) -> Result<u8> {
@@ -381,19 +409,19 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    fn read_text(&mut self) -> Result<&'a str> {
+    fn read_name(&mut self) -> Result<String> {
         let initial = self.read_byte()?;
         let major = initial >> 5;
         let info = initial & 0x1F;
-        if major != 3 {
+        if major != 2 && major != 3 {
             return Err(anyhow!(
-                "Expected CBOR text string, got major type {}",
+                "Expected CBOR byte or text string, got major type {}",
                 major
             ));
         }
         let len = self.read_uint_val(info)? as usize;
         let bytes = self.read_exact(len)?;
-        std::str::from_utf8(bytes).map_err(|e| anyhow!("Invalid UTF-8 in CBOR string: {}", e))
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn read_bool(&mut self) -> Result<bool> {
@@ -405,14 +433,17 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    fn read_map_len(&mut self) -> Result<usize> {
+    fn read_map_header(&mut self) -> Result<Option<usize>> {
         let initial = self.read_byte()?;
+        if initial == 0xBF {
+            return Ok(None);
+        }
         let major = initial >> 5;
         let info = initial & 0x1F;
         if major != 5 {
             return Err(anyhow!("Expected CBOR map, got major type {}", major));
         }
-        Ok(self.read_uint_val(info)? as usize)
+        Ok(Some(self.read_uint_val(info)? as usize))
     }
 
     fn skip_value(&mut self) -> Result<()> {
@@ -421,26 +452,50 @@ impl<'a> CborCursor<'a> {
         let info = initial & 0x1F;
         match major {
             0 | 1 | 7 => {
-                let _ = self.read_uint_val(info)?;
+                if info != 31 {
+                    let _ = self.read_uint_val(info)?;
+                }
                 Ok(())
             }
             2 | 3 => {
-                let len = self.read_uint_val(info)? as usize;
-                let _ = self.read_exact(len)?;
+                if info == 31 {
+                    while self.peek_byte() != Some(0xFF) {
+                        self.skip_value()?;
+                    }
+                    let _ = self.read_byte()?;
+                } else {
+                    let len = self.read_uint_val(info)? as usize;
+                    let _ = self.read_exact(len)?;
+                }
                 Ok(())
             }
             4 => {
-                let len = self.read_uint_val(info)? as usize;
-                for _ in 0..len {
-                    self.skip_value()?;
+                if info == 31 {
+                    while self.peek_byte() != Some(0xFF) {
+                        self.skip_value()?;
+                    }
+                    let _ = self.read_byte()?;
+                } else {
+                    let len = self.read_uint_val(info)? as usize;
+                    for _ in 0..len {
+                        self.skip_value()?;
+                    }
                 }
                 Ok(())
             }
             5 => {
-                let len = self.read_uint_val(info)? as usize;
-                for _ in 0..len {
-                    self.skip_value()?;
-                    self.skip_value()?;
+                if info == 31 {
+                    while self.peek_byte() != Some(0xFF) {
+                        self.skip_value()?;
+                        self.skip_value()?;
+                    }
+                    let _ = self.read_byte()?;
+                } else {
+                    let len = self.read_uint_val(info)? as usize;
+                    for _ in 0..len {
+                        self.skip_value()?;
+                        self.skip_value()?;
+                    }
                 }
                 Ok(())
             }

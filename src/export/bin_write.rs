@@ -7,6 +7,20 @@ struct DecompressedBlock {
 }
 
 pub fn export_bin(arena: &TreeArena, block_size_kb: usize, compress_level: i32) -> Result<Vec<u8>> {
+    let owned = arena.clone();
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || export_bin_inner(&owned, block_size_kb, compress_level))
+        .map_err(|e| anyhow!("failed to spawn binary export thread: {}", e))?
+        .join()
+        .map_err(|_| anyhow!("binary export panicked"))?
+}
+
+fn export_bin_inner(
+    arena: &TreeArena,
+    block_size_kb: usize,
+    compress_level: i32,
+) -> Result<Vec<u8>> {
     let mut file_bytes = Vec::new();
 
     // 1. Write File Signature: "\xbfncduEX1"
@@ -24,33 +38,17 @@ pub fn export_bin(arena: &TreeArena, block_size_kb: usize, compress_level: i32) 
     // Map each node to its (block_num, offset_in_decompressed_block)
     let mut node_offsets: FxHashMap<NodeId, (u32, usize)> = FxHashMap::default();
 
-    // Backpatch locations for `sub` pointers: (parent_node_id, block_num, offset_in_decompressed_block)
-    let mut sub_backpatches: Vec<(NodeId, usize, usize)> = Vec::new();
-
-    // Perform depth-first traversal to serialize items across data blocks
+    // Perform post-order depth-first traversal (children before parent)
     let root_id = arena.root;
-    serialize_item_dfs(
+    serialize_item_postorder(
         arena,
         root_id,
+        None,
         None,
         target_block_bytes,
         &mut blocks,
         &mut node_offsets,
-        &mut sub_backpatches,
     )?;
-
-    // Backpatch all `sub` (key 12) pointers to point to the LAST child
-    for (parent_id, block_idx, patch_pos) in sub_backpatches {
-        let parent = arena.get(parent_id);
-        if let Some(&last_child_id) = parent.children.last() {
-            if let Some(&(child_block_num, child_offset)) = node_offsets.get(&last_child_id) {
-                let absolute_ref =
-                    ((child_block_num as u64) << 24) | (child_offset as u64 & 0xFFFFFF);
-                let bytes = absolute_ref.to_be_bytes();
-                blocks[block_idx].data[patch_pos..patch_pos + 8].copy_from_slice(&bytes);
-            }
-        }
-    }
 
     let mut index_content = Vec::new();
 
@@ -63,7 +61,7 @@ pub fn export_bin(arena: &TreeArena, block_size_kb: usize, compress_level: i32) 
             ));
         }
 
-        let compressed_data = zstd::stream::encode_all(&block.data[..], compress_level)?;
+        let compressed_data = zstd::bulk::compress(&block.data, compress_level)?;
 
         // Block payload = 4 bytes block_num + compressed_data
         let mut data_payload = Vec::with_capacity(4 + compressed_data.len());
@@ -115,29 +113,33 @@ pub fn export_bin(arena: &TreeArena, block_size_kb: usize, compress_level: i32) 
     Ok(file_bytes)
 }
 
-fn serialize_item_dfs(
+fn itemref_rel_or_abs(
+    target_block: u32,
+    target_offset: usize,
+    cur_block: u32,
+    cur_offset: usize,
+) -> i64 {
+    if target_block == cur_block {
+        (target_offset as i64) - (cur_offset as i64)
+    } else {
+        let abs_ref = ((target_block as u64) << 24) | (target_offset as u64 & 0xFFFFFF);
+        abs_ref as i64
+    }
+}
+
+fn serialize_item_postorder(
     arena: &TreeArena,
     node_id: NodeId,
     prev_sibling_id: Option<NodeId>,
+    parent_dev: Option<u64>,
     target_block_bytes: usize,
     blocks: &mut Vec<DecompressedBlock>,
     node_offsets: &mut FxHashMap<NodeId, (u32, usize)>,
-    sub_backpatches: &mut Vec<(NodeId, usize, usize)>,
 ) -> Result<()> {
-    // Check if the current block has reached target size
-    let curr_block_len = blocks.last().unwrap().data.len();
-    if curr_block_len >= target_block_bytes {
-        blocks.push(DecompressedBlock { data: Vec::new() });
-    }
-
-    let block_idx = blocks.len() - 1;
-    let offset = blocks[block_idx].data.len();
-    node_offsets.insert(node_id, (block_idx as u32, offset));
-
     let node = arena.get(node_id);
 
     // Determine ncdu 2.x item type code:
-    // 1 = dir, 0 = file, 2 = not-reg, 3 = hardlink, -1 = read-err, -2 = excluded, -3 = other-fs, -4 = kernfs
+    // 0 = dir, 1 = file, 2 = not-reg, 3 = hardlink, -1 = read-err, -2 = excluded, -3 = other-fs, -4 = kernfs
     let item_type = if node.flags.contains(EntryFlags::KERNFS) {
         -4i64
     } else if node.flags.contains(EntryFlags::OTHER_FS) {
@@ -147,109 +149,134 @@ fn serialize_item_dfs(
     } else if node.flags.contains(EntryFlags::READ_ERROR) && !node.is_dir() {
         -1i64
     } else if node.is_dir() {
-        1i64
+        0i64
     } else if node.flags.contains(EntryFlags::NOT_REG) {
         2i64
     } else if node.flags.contains(EntryFlags::HARD_LINK) || node.nlink > 1 {
         3i64
     } else {
-        0i64
+        1i64
     };
 
-    // Build fields list to count maps size
+    // Serialize children first (post-order) for non-excluded directories
+    if item_type == 0 {
+        let next_parent_dev = if node.dev != 0 {
+            Some(node.dev)
+        } else {
+            parent_dev
+        };
+        let mut prev_child = None;
+        for &child_id in &node.children {
+            serialize_item_postorder(
+                arena,
+                child_id,
+                prev_child,
+                next_parent_dev,
+                target_block_bytes,
+                blocks,
+                node_offsets,
+            )?;
+            prev_child = Some(child_id);
+        }
+    }
+
+    // Check if the current block has reached target size
+    if blocks.last().unwrap().data.len() >= target_block_bytes {
+        blocks.push(DecompressedBlock { data: Vec::new() });
+    }
+
+    let block_idx = blocks.len() - 1;
+    let offset = blocks[block_idx].data.len();
+    node_offsets.insert(node_id, (block_idx as u32, offset));
+
     let mut fields = Vec::new();
 
     // 0: type
     fields.push((0u8, CborValue::Int(item_type)));
 
-    // 1: name
-    fields.push((1u8, CborValue::Text(&node.name)));
+    // 1: name (CBOR byte string in ncduEX1)
+    fields.push((1u8, CborValue::Bytes(node.name.as_bytes())));
 
     // 2: prev (relative Itemref if same block, or absolute if different block)
     if let Some(prev_id) = prev_sibling_id {
         if let Some(&(prev_block, prev_offset)) = node_offsets.get(&prev_id) {
-            if prev_block == block_idx as u32 {
-                let rel_ref = (prev_offset as i64) - (offset as i64);
-                fields.push((2u8, CborValue::Int(rel_ref)));
-            } else {
-                let abs_ref = ((prev_block as u64) << 24) | (prev_offset as u64 & 0xFFFFFF);
-                fields.push((2u8, CborValue::Int(abs_ref as i64)));
+            let rel_or_abs = itemref_rel_or_abs(prev_block, prev_offset, block_idx as u32, offset);
+            fields.push((2u8, CborValue::Int(rel_or_abs)));
+        }
+    }
+
+    if item_type > -2 {
+        // 3: asize
+        fields.push((3u8, CborValue::Int(node.asize)));
+
+        // 4: dsize
+        fields.push((4u8, CborValue::Int(node.dsize)));
+
+        // 5: dev (only on root or mountpoint boundary)
+        if node.dev != 0 && parent_dev != Some(node.dev) {
+            fields.push((5u8, CborValue::Int(node.dev as i64)));
+        }
+
+        // 6: rderr (true = error on dir itself, false = error in subtree)
+        if node.flags.contains(EntryFlags::READ_ERROR) {
+            fields.push((6u8, CborValue::Bool(true)));
+        } else if node.flags.contains(EntryFlags::SUB_ERROR) {
+            fields.push((6u8, CborValue::Bool(false)));
+        }
+
+        if item_type == 0 {
+            let stats = node.get_stats();
+            // 7: cumasize
+            fields.push((7u8, CborValue::Int(stats.total_asize)));
+            // 8: cumdsize
+            fields.push((8u8, CborValue::Int(stats.total_dsize)));
+
+            // 9: shrasize & 10: shrdsize
+            if stats.shared_size > 0 {
+                fields.push((9u8, CborValue::Int(stats.shared_size)));
+                fields.push((10u8, CborValue::Int(stats.shared_size)));
+            }
+
+            // 11: items
+            fields.push((11u8, CborValue::Int(stats.item_count as i64)));
+
+            // 12: sub (pointer to LAST child)
+            if let Some(&last_child_id) = node.children.last() {
+                if let Some(&(child_block, child_offset)) = node_offsets.get(&last_child_id) {
+                    let sub_ref =
+                        itemref_rel_or_abs(child_block, child_offset, block_idx as u32, offset);
+                    fields.push((12u8, CborValue::Int(sub_ref)));
+                }
             }
         }
-    }
 
-    // 3: asize
-    fields.push((3u8, CborValue::Int(node.asize)));
-
-    // 4: dsize
-    fields.push((4u8, CborValue::Int(node.dsize)));
-
-    // 5: dev
-    fields.push((5u8, CborValue::Int(node.dev as i64)));
-
-    // 6: rderr (true = error on dir itself, false = error in subtree)
-    if node.flags.contains(EntryFlags::READ_ERROR) {
-        fields.push((6u8, CborValue::Bool(true)));
-    } else if node.flags.contains(EntryFlags::SUB_ERROR) {
-        fields.push((6u8, CborValue::Bool(false)));
-    }
-
-    if node.is_dir() {
-        let stats = node.get_stats();
-        // 7: cumasize
-        fields.push((7u8, CborValue::Int(stats.total_asize)));
-        // 8: cumdsize
-        fields.push((8u8, CborValue::Int(stats.total_dsize)));
-
-        // 9: shrasize & 10: shrdsize
-        if stats.shared_size > 0 {
-            fields.push((9u8, CborValue::Int(stats.shared_size)));
-            fields.push((10u8, CborValue::Int(stats.shared_size)));
+        // 13: ino & 14: nlink (only for type 3 hard-link candidates or when nlink > 1)
+        if item_type == 3 || node.nlink > 1 {
+            if node.ino != 0 {
+                fields.push((13u8, CborValue::Int(node.ino as i64)));
+            }
+            if node.nlink > 1 {
+                fields.push((14u8, CborValue::Int(node.nlink as i64)));
+            }
         }
 
-        // 11: items
-        fields.push((11u8, CborValue::Int(stats.item_count as i64)));
-
-        // 12: sub (last child placeholder)
-        if !node.children.is_empty() {
-            fields.push((12u8, CborValue::PlaceholderU64));
+        if let Some(ref ext) = node.extended {
+            // 15: uid
+            fields.push((15u8, CborValue::Int(ext.uid as i64)));
+            // 16: gid
+            fields.push((16u8, CborValue::Int(ext.gid as i64)));
+            // 17: mode
+            fields.push((17u8, CborValue::Int(ext.mode as i64)));
+            // 18: mtime
+            fields.push((18u8, CborValue::Int(ext.mtime)));
         }
-    }
-
-    // 13: ino & 14: nlink (only for type 3 hard-link candidates or when nlink > 1)
-    if item_type == 3 || node.nlink > 1 {
-        if node.ino != 0 {
-            fields.push((13u8, CborValue::Int(node.ino as i64)));
-        }
-        if node.nlink > 1 {
-            fields.push((14u8, CborValue::Int(node.nlink as i64)));
-        }
-    }
-
-    if let Some(ref ext) = node.extended {
-        // 15: uid
-        fields.push((15u8, CborValue::Int(ext.uid as i64)));
-        // 16: gid
-        fields.push((16u8, CborValue::Int(ext.gid as i64)));
-        // 17: mode
-        fields.push((17u8, CborValue::Int(ext.mode as i64)));
-        // 18: mtime
-        fields.push((18u8, CborValue::Int(ext.mtime)));
     }
 
     let buf = &mut blocks[block_idx].data;
 
-    // Write CBOR Map Header
-    let num_pairs = fields.len();
-    if num_pairs <= 23 {
-        buf.push(0xA0 | (num_pairs as u8));
-    } else {
-        buf.push(0xB8);
-        buf.push(num_pairs as u8);
-    }
-
+    // Write indefinite-length CBOR Map Header (0xbf) and break footer (0xff)
+    buf.push(0xBF);
     for (k, v) in fields {
-        // Write key (unsigned integer)
         if k <= 23 {
             buf.push(k);
         } else {
@@ -257,55 +284,21 @@ fn serialize_item_dfs(
             buf.push(k);
         }
 
-        // Write value
         match v {
-            CborValue::Int(val) => {
-                encode_cbor_int(buf, val);
-            }
-            CborValue::Text(s) => {
-                encode_cbor_text(buf, s);
-            }
-            CborValue::Bool(b) => {
-                if b {
-                    buf.push(0xF5);
-                } else {
-                    buf.push(0xF4);
-                }
-            }
-            CborValue::PlaceholderU64 => {
-                buf.push(0x1B);
-                let patch_pos = buf.len();
-                buf.extend_from_slice(&[0u8; 8]);
-                sub_backpatches.push((node_id, block_idx, patch_pos));
-            }
+            CborValue::Int(val) => encode_cbor_int(buf, val),
+            CborValue::Bytes(b) => encode_cbor_bytes(buf, b),
+            CborValue::Bool(b) => buf.push(if b { 0xF5 } else { 0xF4 }),
         }
     }
-
-    // Recursively serialize children
-    let num_children = arena.get(node_id).children.len();
-    let mut prev_child = None;
-    for i in 0..num_children {
-        let child_id = arena.get(node_id).children[i];
-        serialize_item_dfs(
-            arena,
-            child_id,
-            prev_child,
-            target_block_bytes,
-            blocks,
-            node_offsets,
-            sub_backpatches,
-        )?;
-        prev_child = Some(child_id);
-    }
+    buf.push(0xFF);
 
     Ok(())
 }
 
 enum CborValue<'a> {
     Int(i64),
-    Text(&'a str),
+    Bytes(&'a [u8]),
     Bool(bool),
-    PlaceholderU64,
 }
 
 fn encode_cbor_int(buf: &mut Vec<u8>, val: i64) {
@@ -348,22 +341,21 @@ fn encode_cbor_int(buf: &mut Vec<u8>, val: i64) {
     }
 }
 
-fn encode_cbor_text(buf: &mut Vec<u8>, text: &str) {
-    let bytes = text.as_bytes();
+fn encode_cbor_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     let len = bytes.len() as u64;
     if len < 24 {
-        buf.push(0x60 | (len as u8));
+        buf.push(0x40 | (len as u8));
     } else if len <= 0xff {
-        buf.push(0x78);
+        buf.push(0x58);
         buf.push(len as u8);
     } else if len <= 0xffff {
-        buf.push(0x79);
+        buf.push(0x59);
         buf.extend_from_slice(&(len as u16).to_be_bytes());
     } else if len <= 0xffffffff {
-        buf.push(0x7a);
+        buf.push(0x5a);
         buf.extend_from_slice(&(len as u32).to_be_bytes());
     } else {
-        buf.push(0x7b);
+        buf.push(0x5b);
         buf.extend_from_slice(&len.to_be_bytes());
     }
     buf.extend_from_slice(bytes);
