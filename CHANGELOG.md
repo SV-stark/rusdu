@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Developer tooling & docs**: Added `rust-toolchain.toml` (pinning stable + `rustfmt`/`clippy`), `CONTRIBUTING.md`, crate-level documentation in `src/lib.rs`, and typed `RusduError` in `src/error.rs`.
+- **Cross-platform mount parsing tests**: Added `test_proc_mounts_parsing_and_longest_prefix_match` in `src/scan/filter.rs`.
+
+### Changed
+- **Modularized UI**: Split `src/ui/mod.rs` into `state.rs`, `input.rs`, `fuzzy.rs`, and `analytics.rs`, and split `src/ui/browser.rs` modals and file preview into `dialogs.rs` and `preview.rs`.
+- **Safer Linux kernfs detection (`src/scan/filter.rs`)**: Replaced `unsafe` `libc::statfs` calls with safe `/proc/self/mounts` parsing and longest-prefix matching.
+- **Manifest & API hygiene**: Removed redundant `package.homepage` and added `[lints.rust] unsafe_op_in_unsafe_fn = "warn"` in `Cargo.toml`; narrowed internal `delete` and `shell` modules to `pub(crate)`; removed unused `src/util.rs`.
+- **CI workflows**: Upgraded GitHub Actions to Node.js 24-compatible versions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`) and `taiki-e/install-action@v2.90.19`.
+
 ## [0.5.1] - 2026-12-06
 
 ### Fixed — `ncdu 2.9.2` Binary CBOR (`ncduEX1`) Interoperability

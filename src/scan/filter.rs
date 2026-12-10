@@ -86,43 +86,8 @@ impl Filter {
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(path_str) = path.to_str() {
-                if let Ok(c_path) = std::ffi::CString::new(path_str) {
-                    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-                    // SAFETY: c_path is a valid null-terminated C string, and buf points to valid uninitialized memory for libc::statfs.
-                    let res = unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
-                    if res == 0 {
-                        // SAFETY: libc::statfs returned 0 indicating buf was successfully initialized.
-                        let buf = unsafe { buf.assume_init() };
-                        let f_type = buf.f_type as u64;
-                        const PROC_SUPER_MAGIC: u64 = 0x9fa0;
-                        const SYSFS_MAGIC: u64 = 0x62656572;
-                        const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
-                        const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
-                        const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
-                        const SECURITYFS_MAGIC: u64 = 0x73636673;
-                        const DEBUGFS_MAGIC: u64 = 0x64626720;
-                        const TRACEFS_MAGIC: u64 = 0x74726163;
-                        const BPF_FS_MAGIC: u64 = 0xcafe4a11;
-                        const RAMFS_MAGIC: u64 = 0x858458f6;
-
-                        if matches!(
-                            f_type,
-                            PROC_SUPER_MAGIC
-                                | SYSFS_MAGIC
-                                | DEVPTS_SUPER_MAGIC
-                                | CGROUP_SUPER_MAGIC
-                                | CGROUP2_SUPER_MAGIC
-                                | SECURITYFS_MAGIC
-                                | DEBUGFS_MAGIC
-                                | TRACEFS_MAGIC
-                                | BPF_FS_MAGIC
-                                | RAMFS_MAGIC
-                        ) {
-                            return true;
-                        }
-                    }
-                }
+            if is_linux_kernfs_mount(path) {
+                return true;
             }
         }
 
@@ -225,6 +190,75 @@ impl Filter {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_linux_kernfs_mount(path: &Path) -> bool {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static MOUNTS: OnceLock<Vec<(PathBuf, bool)>> = OnceLock::new();
+    let mounts = MOUNTS.get_or_init(|| {
+        let contents = std::fs::read_to_string("/proc/self/mounts")
+            .or_else(|_| std::fs::read_to_string("/proc/mounts"))
+            .unwrap_or_default();
+        parse_proc_mounts(&contents)
+    });
+
+    let abs = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Ok(p) = std::path::absolute(path) {
+        std::borrow::Cow::Owned(p)
+    } else {
+        return false;
+    };
+
+    is_kernfs_in_mounts(mounts, &abs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mounts(contents: &str) -> Vec<(std::path::PathBuf, bool)> {
+    let mut entries = Vec::new();
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let (_dev, Some(raw_mp), Some(fstype)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let mp = unescape_proc_mount_path(raw_mp);
+        let is_kernfs = matches!(
+            fstype,
+            "proc"
+                | "sysfs"
+                | "devpts"
+                | "cgroup"
+                | "cgroup2"
+                | "securityfs"
+                | "debugfs"
+                | "tracefs"
+                | "bpf"
+                | "ramfs"
+        );
+        entries.push((std::path::PathBuf::from(mp), is_kernfs));
+    }
+    // Longest mount point first so nested mounts shadow parent mounts.
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+    entries
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_kernfs_in_mounts(mounts: &[(std::path::PathBuf, bool)], abs_path: &Path) -> bool {
+    mounts
+        .iter()
+        .find(|(mp, _)| abs_path.starts_with(mp))
+        .is_some_and(|(_, is_kernfs)| *is_kernfs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_proc_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +310,28 @@ mod tests {
         let _ = std::fs::remove_file(&invalid_path);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_proc_mounts_parsing_and_longest_prefix_match() {
+        let sample = "\
+/dev/sda1 / ext4 rw,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime 0 0
+/dev/sdb1 /mnt/my\\040drive ext4 rw 0 0
+";
+        let mounts = parse_proc_mounts(sample);
+        assert!(is_kernfs_in_mounts(&mounts, Path::new("/proc/cpuinfo")));
+        assert!(is_kernfs_in_mounts(&mounts, Path::new("/sys/class/net")));
+        assert!(is_kernfs_in_mounts(
+            &mounts,
+            Path::new("/sys/fs/cgroup/user.slice")
+        ));
+        assert!(!is_kernfs_in_mounts(&mounts, Path::new("/home/user")));
+        assert!(!is_kernfs_in_mounts(
+            &mounts,
+            Path::new("/mnt/my drive/file.txt")
+        ));
     }
 }
