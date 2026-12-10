@@ -50,7 +50,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -68,7 +68,7 @@ jobs:
 
       - name: Install packaging tools (cargo-deb, cargo-generate-rpm)
         if: matrix.pkg_deb || matrix.pkg_rpm
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-deb,cargo-generate-rpm
 
@@ -109,7 +109,7 @@ jobs:
           cargo generate-rpm --target "${{ matrix.target }}" -o dist/
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.asset_base }}
           path: dist/*
@@ -122,7 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download All Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           pattern: dist-*
@@ -133,7 +133,7 @@ jobs:
         run: sha256sum * > SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           generate_release_notes: true
